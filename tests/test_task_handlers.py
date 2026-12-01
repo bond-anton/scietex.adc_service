@@ -9,6 +9,7 @@ import pytest
 from scietex.adc_service.config import AdcDeviceSettings, AdcServiceSettings
 from scietex.adc_service.devices import (
     AdcDeviceRegistry,
+    ChannelReading,
     DeviceConfigError,
     DeviceNotFound,
     DeviceOpenError,
@@ -25,6 +26,7 @@ from scietex.adc_service.task_handlers import (
     AdcReadHandler,
     AdcReadResponse,
 )
+from scietex.adc_service.task_handlers import read as read_module
 from scietex.adc_service.task_handlers._request import error_result
 from scietex.hal.adc import ADCFrameError
 from scietex.hal.spi import TransportClosed
@@ -40,6 +42,23 @@ class FailingChannel:
     @property
     def value(self) -> int:
         raise self.exc
+
+
+class ScriptedChannel:
+    """Channel double returning the next scripted code per read.
+
+    ``reads`` counts the conversions actually performed, so a test can assert
+    the handler hit the device once per requested sample.
+    """
+
+    def __init__(self, codes: list[int]) -> None:
+        self._codes = iter(codes)
+        self.reads = 0
+
+    @property
+    def value(self) -> int:
+        self.reads += 1
+        return next(self._codes)
 
 
 def _context() -> TaskHandlerContext:
@@ -244,6 +263,86 @@ async def test_read_differential_pair(fake_parts) -> None:
     assert response.differential is True
     assert response.code == 300
     assert response.voltage == pytest.approx(300 * 3.3 / 4096)
+
+
+@pytest.mark.asyncio
+async def test_read_averages_samples_in_one_task(fake_parts) -> None:
+    """``samples`` conversions of the same input are averaged into one answer."""
+    settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE", v_ref=3.3)})
+    registry = _registry(settings)
+    channel = ScriptedChannel([100, 200, 300, 401])
+    _device(registry).channels = (channel,)
+
+    result = await _handler(AdcReadHandler, registry).handle(
+        _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "samples": 4}), capabilities=_capabilities()
+    )
+
+    response = _decode(result, AdcReadResponse)
+    assert channel.reads == 4
+    assert response.code == 250  # mean 250.25, banker's rounding
+    assert response.voltage == pytest.approx(250.25 * 3.3 / 4096)
+
+
+@pytest.mark.asyncio
+async def test_read_single_sample_is_the_pre_averaging_response(fake_parts) -> None:
+    """``samples=1`` (the default) encodes exactly as it did before averaging."""
+    settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE", v_ref=3.3)})
+    registry = _registry(settings)
+    _device(registry).channels[2].code = 2048
+
+    result = await _handler(AdcReadHandler, registry).handle(
+        _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "channel": 2}), capabilities=_capabilities()
+    )
+
+    assert result.payload == b'{"device_id":"adc0","channel":2,"differential":false,"code":2048,"voltage":1.65}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("samples", [0, 257])
+async def test_read_rejects_samples_outside_bounds(fake_parts, samples) -> None:
+    """The averaging count is validated through the regular request-rejection path."""
+    settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE", v_ref=3.3)})
+    registry = _registry(settings)
+    channel = ScriptedChannel([1, 2, 3])
+    _device(registry).channels = (channel,)
+
+    result = await _handler(AdcReadHandler, registry).handle(
+        _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "samples": samples}), capabilities=_capabilities()
+    )
+
+    assert result.status == "error"
+    assert result.error_code == "INVALID_REQUEST"
+    assert result.retryable is False
+    assert channel.reads == 0
+
+
+@pytest.mark.asyncio
+async def test_read_missing_voltage_does_not_average_over_the_hole(fake_parts, monkeypatch) -> None:
+    """One unmeasurable sample makes the whole answer unmeasurable.
+
+    ``AdcReadResponse.code`` is a plain int, so only ``voltage`` can carry the
+    hole; its mean must not be taken over the remaining values.
+    """
+    settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE", v_ref=3.3)})
+    registry = _registry(settings)
+    scripted = [
+        ChannelReading("adc0", 0, False, 100, 0.1),
+        ChannelReading("adc0", 0, False, 200, None),
+        ChannelReading("adc0", 0, False, 300, 0.3),
+    ]
+
+    async def _next_reading(*_args, **_kwargs) -> ChannelReading:
+        return scripted.pop(0)
+
+    monkeypatch.setattr(read_module, "read_channel", _next_reading)
+
+    result = await _handler(AdcReadHandler, registry).handle(
+        _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "samples": 3}), capabilities=_capabilities()
+    )
+
+    response = _decode(result, AdcReadResponse)
+    assert response.code == 200
+    assert response.voltage is None
 
 
 @pytest.mark.asyncio

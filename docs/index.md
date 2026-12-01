@@ -82,7 +82,7 @@ rules, and validation behavior.
 | Task | Lane | Request | Result |
 |---|---|---|---|
 | `adc:list` | control | `device_id` (optional; omit to list all) | `devices[]` with `device_id`, `available`, `error`, `v_ref`, `channels`, `differential`, `poll`; plus `poll_enabled` |
-| `adc:read` | data | `device_id`, `channel` (default `0`), `differential` (default `false`) | `device_id`, `channel`, `differential`, `code`, `voltage` |
+| `adc:read` | data | `device_id`, `channel` (default `0`), `differential` (default `false`), `samples` (default `1`, max `256`) | `device_id`, `channel`, `differential`, `code`, `voltage` |
 | `adc:read_all` | data | `device_id` | `device_id`, `codes`, `voltages` |
 
 There is no `adc:read_differential` task. Differential reads are `adc:read` with
@@ -92,6 +92,13 @@ a single-ended input index.
 `voltage` is `code * v_ref / 4096`, or `null` when the device has no `v_ref`
 configured. `adc:read_all` reads the reference once per call so every channel in
 one response is scaled with the same value.
+
+`samples` averages several conversions of the same input inside one task: `code`
+is the rounded mean of the raw codes and `voltage` the mean of the scaled values,
+so a caller that needs a low-noise reading pays one round trip instead of one per
+conversion. A count outside `1..256` is rejected as `INVALID_REQUEST`. Any read
+without a reference voltage makes the whole `voltage` `null` instead of averaging
+over the gap.
 
 ## Telemetry
 

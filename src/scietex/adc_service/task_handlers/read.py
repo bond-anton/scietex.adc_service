@@ -4,9 +4,15 @@ Both handlers read the live device at request time; nothing is cached, so a
 result is the bus state at the moment the task ran. The reference voltage is
 read once per call and the raw codes are scaled here, rather than through
 `ADCChannel.voltage`, so every channel in one response uses the same reference.
+
+``adc:read`` can average several conversions of one input inside a single task.
+A caller that needs a low-noise value (a calibration sweep) would otherwise pay
+a full cross-service round trip per sample, each of which waits on the worker's
+blocking task fetch.
 """
 
-from typing import ClassVar
+import statistics
+from typing import ClassVar, cast
 
 import msgspec
 
@@ -27,6 +33,11 @@ ADC_READ_TASK_NAME = "adc:read"
 #: Task name for a full single-ended sweep.
 ADC_READ_ALL_TASK_NAME = "adc:read_all"
 
+#: Upper bound on the per-call averaging count. One conversion is a blocking
+#: bus transaction, so an unbounded count would hold the device lock for an
+#: arbitrarily long time; a calibration point needs a handful of samples.
+MAX_SAMPLES: int = 256
+
 
 class AdcReadRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Request payload for ``adc:read``.
@@ -37,11 +48,13 @@ class AdcReadRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             ``differential`` is set.
         differential: Read a pseudo-differential pair instead of a
             single-ended input.
+        samples: Number of conversions to average into one result.
     """
 
     device_id: str
     channel: int = 0
     differential: bool = False
+    samples: int = 1
 
 
 class AdcReadResponse(msgspec.Struct, frozen=True):
@@ -51,7 +64,7 @@ class AdcReadResponse(msgspec.Struct, frozen=True):
         device_id: Device the reading came from.
         channel: Index that was read.
         differential: Whether ``channel`` names a differential pair.
-        code: Raw 12-bit code.
+        code: Raw 12-bit code, rounded mean across the averaged reads.
         voltage: Code scaled by the device reference, or ``None`` when the
             device has no reference voltage configured.
     """
@@ -111,24 +124,34 @@ class AdcReadHandler(TaskHandler):
         return [ADC_READ_TASK_NAME]
 
     async def handle(self, task_data: TaskData, *, capabilities: TaskCapabilities) -> TaskResult:
-        """Read one input or differential pair and scale it in volts."""
+        """Read one input or differential pair, averaging ``samples`` conversions."""
         try:
             request = decode_request(task_data, AdcReadRequest)
-            reading = await read_channel(
-                self._devices,
-                request.device_id,
-                request.channel,
-                differential=request.differential,
-            )
+            if not 1 <= request.samples <= MAX_SAMPLES:
+                raise msgspec.ValidationError(f"samples must be between 1 and {MAX_SAMPLES}, got {request.samples}")
+            readings = [
+                await read_channel(
+                    self._devices,
+                    request.device_id,
+                    request.channel,
+                    differential=request.differential,
+                )
+                for _ in range(request.samples)
+            ]
         except Exception as exc:
             return error_result(exc)
+        first = readings[0]
+        volts = [reading.voltage for reading in readings]
         return ok_result(
             AdcReadResponse(
-                device_id=reading.device_id,
-                channel=reading.channel,
-                differential=reading.differential,
-                code=reading.code,
-                voltage=reading.voltage,
+                device_id=first.device_id,
+                channel=first.channel,
+                differential=first.differential,
+                code=round(statistics.mean(reading.code for reading in readings)),
+                # A device without a configured reference reports no voltage on
+                # every read; averaging the rest would hide that the point has
+                # no calibrated meaning at all.
+                voltage=None if any(value is None for value in volts) else statistics.fmean(cast("list[float]", volts)),
             )
         )
 

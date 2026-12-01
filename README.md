@@ -53,7 +53,8 @@ service runs in the foreground until `SIGINT` or `SIGTERM`.
 
 Submit an `adc:read` task to the worker with payload
 `{"device_id": "adc0", "channel": 0}`. The result carries the raw 12-bit `code`
-and the scaled `voltage`.
+and the scaled `voltage`. Add `"samples": 4` to average four conversions of the
+input into that one result.
 
 ## Configuration at a glance
 
@@ -95,7 +96,7 @@ device stays silent until its rows are defined.
 | Task | Lane | Request | Result |
 |---|---|---|---|
 | `adc:list` | control | optional `device_id` | per-device `device_id`, `available`, `error`, `v_ref`, `channels`, `differential`, `poll`; plus `poll_enabled` |
-| `adc:read` | data | `device_id`, `channel`, `differential` | `device_id`, `channel`, `differential`, `code`, `voltage` |
+| `adc:read` | data | `device_id`, `channel`, `differential`, `samples` | `device_id`, `channel`, `differential`, `code`, `voltage` |
 | `adc:read_all` | data | `device_id` | `device_id`, `codes`, `voltages` |
 
 Differential reads use `adc:read` with `differential: true`; `channel` then
