@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from scietex.hal import adc as hal
 
-from .config import AdcDeviceSettings, AdcServiceSettings
+from .config import AdcCalibrationSettings, AdcDeviceSettings, AdcServiceSettings
 
 #: 12-bit converter full scale; also the voltage divisor (DS21298E §4.2).
 FULL_SCALE: int = 1 << 12
@@ -365,9 +365,49 @@ def voltage(code: int, v_ref: float | None) -> float | None:
     return code * v_ref / FULL_SCALE
 
 
+def scale_code(
+    code: int,
+    v_ref: float | None,
+    calibration: AdcCalibrationSettings | None,
+) -> float | None:
+    """Convert a raw code to volts, applying a positive-gain calibration.
+
+    A calibration replaces the nominal ``v_ref`` scaling entirely: its fitted
+    slope and offset are the same source of truth the calibration tool used, so
+    a point that was fitted round-trips to its reference voltage. A ``None``
+    calibration, or one with a non-positive gain, falls back to `voltage`.
+    """
+    if calibration is not None and calibration.gain_code_per_v > 0:
+        return (code - calibration.zero_code) / calibration.gain_code_per_v
+    return voltage(code, v_ref)
+
+
+def calibration_for(
+    registry: AdcDeviceRegistry,
+    device_id: str,
+    index: int,
+) -> AdcCalibrationSettings | None:
+    """Return the calibration of single-ended input ``index``, or ``None``.
+
+    Calibration belongs to an explicit channel row, so an input without a row
+    (including a device with no rows) has none. ``index`` is a single-ended
+    channel index: differential pairs are not config rows and have no
+    calibration. An unknown or unconfigured device also yields ``None``: the
+    read path resolves the device first and raises the proper error before
+    scaling.
+    """
+    settings = registry.settings
+    if settings is None:
+        return None
+    cfg = settings.devices.get(device_id)
+    if cfg is None:
+        return None
+    return next((entry.calibration for entry in cfg.channels if entry.channel == index), None)
+
+
 @dataclass(frozen=True)
 class ChannelReading:
-    """One sampled input: the raw code and the code scaled by the reference."""
+    """One sampled input: the raw code and the code converted to volts."""
 
     device_id: str
     channel: int
@@ -400,10 +440,15 @@ async def read_channel(
         device = registry.get(device_id)
         if differential:
             channel = registry.differential_channel(device_id, index)
+            # Calibration is fitted and published on single-ended channel rows.
+            # A pair index is a separate input namespace, so it must not inherit
+            # the calibration of a same-numbered single-ended channel.
+            calibration = None
         else:
             channel = registry.channel(device_id, index)
+            calibration = calibration_for(registry, device_id, index)
         code = channel.value
-        volts = voltage(code, device.v_ref)
+        volts = scale_code(code, device.v_ref, calibration)
     return ChannelReading(
         device_id=device_id,
         channel=index,
@@ -421,14 +466,15 @@ async def read_all_channels(
 
     `ADC.read_all()` is one device-level operation, so the sweep stays a single
     transaction; only the voltage scaling is repeated per channel, with one
-    reference read so every value in the answer agrees.
+    reference read so the uncalibrated values in the answer agree, and the
+    calibration of each input resolved by its index.
     """
     registry.get(device_id)
     async with registry.read_lock(device_id):
         device = registry.get(device_id)
         codes = device.read_all()
         v_ref = device.v_ref
-        volts = [voltage(code, v_ref) for code in codes]
+        volts = [scale_code(code, v_ref, calibration_for(registry, device_id, index)) for index, code in enumerate(codes)]
     return list(codes), volts
 
 

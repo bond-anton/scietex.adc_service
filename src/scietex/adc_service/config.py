@@ -40,19 +40,35 @@ ADC_CONFIG_SUBDIR: str = "adc"
 ADC_CONFIG_FILE: str = "adc.yml"
 
 
+class AdcCalibrationSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Two-point linear calibration of one input.
+
+    ``gain_code_per_v`` is the fitted slope in codes per volt, ``zero_code`` the
+    code a zero-volt input produces, and ``calibration_id`` an optional tag the
+    calibration tooling can round-trip. A non-positive gain disables the
+    correction and falls back to the nominal reference scaling.
+    """
+
+    gain_code_per_v: float
+    zero_code: float = 0.0
+    calibration_id: str | None = None
+
+
 class AdcChannelSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """One sampled input of a device, keyed by its index in the part's geometry.
 
     ``channel`` is the single-ended input index (the same number ``adc:read``
     takes). ``poll_interval_ms`` is this input's sampling period.
     ``enabled=False`` keeps the input readable on demand while excluding it
-    from the poll plan.
+    from the poll plan. ``calibration`` replaces the nominal reference scaling
+    for this input when present and its gain is positive.
     """
 
     channel: int
     poll_interval_ms: int = 1000
     enabled: bool = True
     label: str | None = None
+    calibration: AdcCalibrationSettings | None = None
 
 
 class AdcDeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

@@ -9,6 +9,7 @@ from scietex.adc_service.config import (
     ADC_CONFIG_FILE,
     ADC_CONFIG_SUBDIR,
     ADC_SETTINGS_DEFAULTS,
+    AdcCalibrationSettings,
     AdcChannelSettings,
     AdcDeviceSettings,
     AdcServiceSettings,
@@ -191,6 +192,43 @@ def test_channel_settings_reject_unknown_field() -> None:
         msgspec.convert({"channel": 0, "interval": 100}, AdcChannelSettings)
 
 
+def test_channel_calibration_decodes() -> None:
+    """A calibrated channel row decodes into the frozen calibration struct."""
+    channel = msgspec.convert(
+        {
+            "channel": 2,
+            "calibration": {"gain_code_per_v": 1210.5, "zero_code": 4.25, "calibration_id": "cal-7"},
+        },
+        AdcChannelSettings,
+    )
+
+    assert isinstance(channel.calibration, AdcCalibrationSettings)
+    assert channel.calibration.gain_code_per_v == 1210.5
+    assert channel.calibration.zero_code == 4.25
+    assert channel.calibration.calibration_id == "cal-7"
+
+
+def test_channel_without_calibration_decodes_to_none() -> None:
+    """An old config without the key stays valid and yields ``None``."""
+    channel = msgspec.convert({"channel": 2, "label": "cell"}, AdcChannelSettings)
+
+    assert channel.calibration is None
+
+
+def test_calibration_defaults() -> None:
+    """Only the gain is required; offset and id default."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0)
+
+    assert calibration.zero_code == 0.0
+    assert calibration.calibration_id is None
+
+
+def test_calibration_rejects_unknown_subfield() -> None:
+    """An unknown calibration key fails the apply instead of being ignored."""
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.convert({"gain_code_per_v": 1000.0, "offset_code": 4.0}, AdcCalibrationSettings)
+
+
 def test_device_poll_defaults_and_empty_channels() -> None:
     """A device entry opts into polling with no channel rows by default."""
     device = msgspec.convert({"type": "MCP3208"}, AdcDeviceSettings)
@@ -229,3 +267,20 @@ def test_channels_round_trip_through_yaml() -> None:
 
     assert decoded == settings
     assert decoded.devices["adc0"].channels[1].enabled is False
+
+
+def test_channel_calibration_round_trips_through_yaml() -> None:
+    """Calibration survives the YAML encode/decode an apply goes through."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0, calibration_id="cal-1")
+    settings = AdcServiceSettings(
+        devices={
+            "adc0": AdcDeviceSettings(
+                type="MCP3208",
+                channels=[AdcChannelSettings(channel=0, calibration=calibration)],
+            )
+        }
+    )
+
+    decoded = msgspec.yaml.decode(msgspec.yaml.encode(settings), type=AdcServiceSettings)
+
+    assert decoded.devices["adc0"].channels[0].calibration == calibration

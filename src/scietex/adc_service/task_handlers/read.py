@@ -1,9 +1,10 @@
 """``adc:read`` and ``adc:read_all`` data-plane tasks: sample converter inputs.
 
 Both handlers read the live device at request time; nothing is cached, so a
-result is the bus state at the moment the task ran. The reference voltage is
-read once per call and the raw codes are scaled here, rather than through
-`ADCChannel.voltage`, so every channel in one response uses the same reference.
+result is the bus state at the moment the task ran. Scaling happens in
+`devices.read_channel` / `devices.read_all_channels`: a configured calibration
+is applied per channel, otherwise the raw code is scaled by the device
+reference. ``code``/``codes`` therefore stay raw in every response.
 
 ``adc:read`` can average several conversions of one input inside a single task.
 A caller that needs a low-noise value (a calibration sweep) would otherwise pay
@@ -65,8 +66,8 @@ class AdcReadResponse(msgspec.Struct, frozen=True):
         channel: Index that was read.
         differential: Whether ``channel`` names a differential pair.
         code: Raw 12-bit code, rounded mean across the averaged reads.
-        voltage: Code scaled by the device reference, or ``None`` when the
-            device has no reference voltage configured.
+        voltage: Code scaled by the channel calibration, or by the device
+            reference when uncalibrated; ``None`` when neither yields a value.
     """
 
     device_id: str
@@ -92,8 +93,8 @@ class AdcReadAllResponse(msgspec.Struct, frozen=True):
     Args:
         device_id: Device the sweep came from.
         codes: Raw codes in single-ended channel order.
-        voltages: ``codes`` scaled by one reference-voltage read, or all
-            ``None`` when the device has no reference voltage configured.
+        voltages: ``codes`` scaled per channel by calibration or the one
+            reference-voltage read; ``None`` where neither yields a value.
     """
 
     device_id: str

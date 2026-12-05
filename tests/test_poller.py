@@ -7,6 +7,7 @@ import pytest
 from conftest import FakeADC, FakeAdcChannel
 
 from scietex.adc_service.config import (
+    AdcCalibrationSettings,
     AdcChannelSettings,
     AdcDeviceSettings,
     AdcServiceSettings,
@@ -221,6 +222,35 @@ async def test_success_after_failure_publishes_and_resets(fake_parts) -> None:
     assert poller.states["adc0"].consecutive_failures == 0
     assert poller.states["adc0"].channels[0].value == 512.0
     assert client.count("scietex:AdcService:inst-1:adc:adc0:0:readings") == 1
+
+
+@pytest.mark.asyncio
+async def test_publishes_calibrated_voltage_with_raw_value(fake_parts) -> None:
+    """The stream's ``value`` stays the raw code; ``voltage`` is calibrated."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
+    settings = AdcServiceSettings(
+        devices={
+            "adc0": AdcDeviceSettings(
+                type="FAKE",
+                v_ref=3.3,
+                channels=[AdcChannelSettings(channel=0, calibration=calibration)],
+            )
+        }
+    )
+    client = RecordingStreamClient()
+    poller, registry = _poller(settings, client)
+    await poller.start()
+    await poller.stop()
+    registry.get("adc0").channels[0].code = 2100
+
+    assert await poller._read_and_publish("adc0", 0) is True
+
+    _, fields, _ = client.entries[-1]
+    published = dict(fields)
+    assert published[b"value"] == b"2100.0"
+    assert float(published[b"voltage"]) == pytest.approx(2.0)
+    assert poller.states["adc0"].channels[0].value == 2100.0
+    assert poller.states["adc0"].channels[0].voltage == pytest.approx(2.0)
 
 
 @pytest.mark.asyncio

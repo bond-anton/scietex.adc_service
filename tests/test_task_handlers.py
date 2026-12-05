@@ -6,7 +6,12 @@ from uuid import uuid4
 import msgspec
 import pytest
 
-from scietex.adc_service.config import AdcDeviceSettings, AdcServiceSettings
+from scietex.adc_service.config import (
+    AdcCalibrationSettings,
+    AdcChannelSettings,
+    AdcDeviceSettings,
+    AdcServiceSettings,
+)
 from scietex.adc_service.devices import (
     AdcDeviceRegistry,
     ChannelReading,
@@ -231,6 +236,31 @@ async def test_read_returns_code_and_voltage(fake_parts) -> None:
     assert response.differential is False
     assert response.code == 2048
     assert response.voltage == pytest.approx(1.65)
+
+
+@pytest.mark.asyncio
+async def test_read_returns_calibrated_voltage_with_raw_code(fake_parts) -> None:
+    """A calibrated channel reports the fitted voltage but leaves ``code`` raw."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
+    settings = AdcServiceSettings(
+        devices={
+            "adc0": AdcDeviceSettings(
+                type="FAKE",
+                v_ref=3.3,
+                channels=[AdcChannelSettings(channel=2, calibration=calibration)],
+            )
+        }
+    )
+    registry = _registry(settings)
+    _device(registry).channels[2].code = 2600
+
+    result = await _handler(AdcReadHandler, registry).handle(
+        _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "channel": 2}), capabilities=_capabilities()
+    )
+
+    response = _decode(result, AdcReadResponse)
+    assert response.code == 2600
+    assert response.voltage == pytest.approx(2.5)
 
 
 @pytest.mark.asyncio
