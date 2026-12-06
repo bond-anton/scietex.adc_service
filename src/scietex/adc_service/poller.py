@@ -23,10 +23,11 @@ from typing import Any
 
 import msgspec
 from glide import (
-    ConnectionError as GlideConnectionError,
+    Batch,
+    RequestError,
 )
 from glide import (
-    RequestError,
+    ConnectionError as GlideConnectionError,
 )
 from glide import (
     TimeoutError as GlideTimeoutError,
@@ -58,6 +59,7 @@ MAX_BACKOFF_MS: int = 60_000
 #: Defaults for a poller configured before the first settings apply.
 DEFAULT_FAILURE_THRESHOLD: int = 3
 DEFAULT_STREAM_MAXLEN: int = 10000
+DEFAULT_STREAM_TTL_S: int = 7200
 
 #: Template of the per-channel readings stream. Frozen contract: the API's
 #: stream reader builds the same key, and nothing type-checks across that
@@ -153,6 +155,7 @@ class AdcPoller:
         self._states: dict[str, AdcDeviceState] = {}
         self._failure_threshold = DEFAULT_FAILURE_THRESHOLD
         self._stream_maxlen = DEFAULT_STREAM_MAXLEN
+        self._stream_ttl_s = DEFAULT_STREAM_TTL_S
 
     @property
     def tasks(self) -> Mapping[str, asyncio.Task[None]]:
@@ -168,6 +171,7 @@ class AdcPoller:
         """Adopt the service-wide thresholds from the applied settings."""
         self._failure_threshold = settings.failure_threshold
         self._stream_maxlen = settings.stream_maxlen
+        self._stream_ttl_s = settings.stream_ttl_s
 
     async def start(self) -> None:
         """Recompute the plan and start one task per sampled device.
@@ -281,8 +285,11 @@ class AdcPoller:
         reading: ChannelReading,
         now: datetime,
     ) -> None:
-        """Append one entry to the channel's readings stream.
+        """Append one entry to the channel's readings stream and refresh its TTL.
 
+        The append and the expiry go out as one non-atomic pipeline, so a
+        stream that keeps receiving samples never expires while a key whose
+        instance generation stopped writing disappears after ``stream_ttl_s``.
         The write is guarded on the client and a glide error is reported to the
         transport health, matching the telemetry loop's handling.
         """
@@ -290,16 +297,19 @@ class AdcPoller:
         if client is None:
             return
         key = readings_key(self._service_name, self._instance_id, device_id, channel)
+        batch = Batch(is_atomic=False)
+        batch.xadd(
+            key,
+            [
+                (b"ts", now.isoformat().encode()),
+                (b"value", encode_value(float(reading.code))),
+                (b"voltage", encode_value(reading.voltage)),
+            ],
+            StreamAddOptions(trim=TrimByMaxLen(exact=False, threshold=self._stream_maxlen)),
+        )
+        batch.expire(key, self._stream_ttl_s)
         try:
-            await client.xadd(
-                key,
-                [
-                    (b"ts", now.isoformat().encode()),
-                    (b"value", encode_value(float(reading.code))),
-                    (b"voltage", encode_value(reading.voltage)),
-                ],
-                StreamAddOptions(trim=TrimByMaxLen(exact=False, threshold=self._stream_maxlen)),
-            )
+            await client.exec(batch, raise_on_error=True)
         except (GlideConnectionError, RequestError, GlideTimeoutError) as exc:
             self._logger.warning("Failed to publish reading for ADC %s[%d]: %s", device_id, channel, exc)
             if self._report_failure is not None:

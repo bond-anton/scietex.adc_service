@@ -250,6 +250,18 @@ def test_service_poll_defaults() -> None:
     assert settings.poll_enabled is True
     assert settings.failure_threshold == 3
     assert settings.stream_maxlen == 10000
+    assert settings.stream_ttl_s == 7200
+
+
+@pytest.mark.parametrize("ttl", [0, -1])
+def test_stream_ttl_must_be_positive(ttl: int) -> None:
+    """An unlimited stream is the defect; there is no zero escape hatch."""
+    with pytest.raises(msgspec.ValidationError):
+        AdcServiceSettings(stream_ttl_s=ttl)
+    with pytest.raises(msgspec.ValidationError):
+        msgspec.convert({"stream_ttl_s": ttl}, AdcServiceSettings)
+    with pytest.raises(msgspec.ValidationError):
+        resolve_section(AdcServiceSettings, [{"stream_ttl_s": ttl}], defaults=ADC_SETTINGS_DEFAULTS)
 
 
 def test_channels_round_trip_through_yaml() -> None:
