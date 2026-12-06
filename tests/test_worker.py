@@ -153,7 +153,7 @@ async def test_apply_hook_rebuilds_after_startup(tmp_path, fake_parts, fake_boot
     applied = AdcServiceSettings(
         devices={
             "a": AdcDeviceSettings(type="FAKE", channels=[AdcChannelSettings(channel=0)]),
-            "b": AdcDeviceSettings(type="FAKE", v_ref=5.0, channels=[AdcChannelSettings(channel=0)]),
+            "b": AdcDeviceSettings(type="FAKE", select_pin=1, v_ref=5.0, channels=[AdcChannelSettings(channel=0)]),
         }
     )
     worker._apply_adc_settings(applied)
@@ -179,7 +179,7 @@ async def test_apply_keeps_unbuildable_device_in_telemetry(tmp_path, fake_parts,
     worker._apply_adc_settings(
         AdcServiceSettings(
             devices={
-                "good": AdcDeviceSettings(type="FAKE", channels=[AdcChannelSettings(channel=0)]),
+                "good": AdcDeviceSettings(type="FAKE", select_pin=1, channels=[AdcChannelSettings(channel=0)]),
                 "bad": AdcDeviceSettings(type="BROKEN"),
             }
         )

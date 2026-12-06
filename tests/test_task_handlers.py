@@ -133,7 +133,7 @@ async def test_list_reports_devices_sorted_with_geometry(fake_parts) -> None:
     """Every configured device is reported, sorted by id, with its live geometry."""
     settings = AdcServiceSettings(
         devices={
-            "b": AdcDeviceSettings(type="FAKE", poll=False),
+            "b": AdcDeviceSettings(type="FAKE", poll=False, select_pin=1),
             "a": AdcDeviceSettings(type="FAKE", v_ref=3.3),
         }
     )
@@ -157,7 +157,12 @@ async def test_list_reports_devices_sorted_with_geometry(fake_parts) -> None:
 
 @pytest.mark.asyncio
 async def test_list_filters_by_device_id(fake_parts) -> None:
-    settings = AdcServiceSettings(devices={"a": AdcDeviceSettings(type="FAKE"), "b": AdcDeviceSettings(type="FAKE")})
+    settings = AdcServiceSettings(
+        devices={
+            "a": AdcDeviceSettings(type="FAKE"),
+            "b": AdcDeviceSettings(type="FAKE", select_pin=1),
+        }
+    )
     result = await _handler(AdcListHandler, _registry(settings)).handle(
         _task(ADC_LIST_TASK_NAME, {"device_id": "b"}), capabilities=_capabilities()
     )

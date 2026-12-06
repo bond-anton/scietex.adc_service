@@ -128,6 +128,40 @@ _TO_KWARG: dict[str, str] = {
 }
 
 
+def bus_address(cfg: AdcDeviceSettings) -> str:
+    """Return the physical SPI address a settings entry addresses.
+
+    The format is ``spi:{bus}:{cs}``, matching the API's uniqueness check:
+    ``bus`` is ``port`` (``None`` means bus 0), ``cs`` is ``select_pin`` when
+    set, else ``device`` (the legacy chip-select number), else 0. ``type`` is
+    not part of the address: two entries on one chip select are one chip even
+    when they name different parts.
+
+    Explicit ``is None`` checks matter here: bus 0 and select pin 0 are real
+    addresses, not "unset".
+    """
+    bus = cfg.port if cfg.port is not None else 0
+    if cfg.select_pin is not None:
+        cs: int | str = cfg.select_pin
+    elif cfg.device is not None:
+        cs = cfg.device
+    else:
+        cs = 0
+    return f"spi:{bus}:{cs}"
+
+
+def duplicate_addresses(settings: AdcServiceSettings) -> dict[str, list[str]]:
+    """Return the bus addresses claimed by two or more device ids.
+
+    Ids in each group are sorted so the result and every message built from it
+    are deterministic. Only colliding addresses appear.
+    """
+    claims: dict[str, list[str]] = {}
+    for device_id, cfg in settings.devices.items():
+        claims.setdefault(bus_address(cfg), []).append(device_id)
+    return {addr: sorted(ids) for addr, ids in claims.items() if len(ids) > 1}
+
+
 def build_adc(device_id: str, cfg: AdcDeviceSettings) -> hal.ADC:
     """Build the HAL device described by one settings entry.
 
@@ -236,6 +270,10 @@ class AdcDeviceRegistry:
         deliberately requires a live device: a rebuild after every device
         failed retries the hardware instead of caching the failure.
 
+        Entries that share one `bus_address` are all recorded as errors and
+        opened by none: the hardware would otherwise be polled twice and
+        published under two ids.
+
         Args:
             settings: The merged settings to realize.
         """
@@ -249,7 +287,20 @@ class AdcDeviceRegistry:
                 dev.close()
             except Exception as exc:
                 self._log.warning("Error closing %s: %s", device_id, exc)
+        # Two entries can name the same chip select, and map iteration order
+        # carries no intent, so no winner can be picked safely. Refuse the
+        # whole group: opening one would double-poll the hardware and publish
+        # a second telemetry device for the same chip.
+        blocked: set[str] = set()
+        for addr, ids in duplicate_addresses(settings).items():
+            message = f"bus address {addr} is claimed by {', '.join(ids)}; none of them will be opened"
+            for device_id in ids:
+                self._errors[device_id] = message
+                blocked.add(device_id)
+            self._log.error("%s", message)
         for device_id, cfg in settings.devices.items():
+            if device_id in blocked:
+                continue
             try:
                 self._devices[device_id] = build_adc(device_id, cfg)
             except (DeviceConfigError, DeviceOpenError) as exc:

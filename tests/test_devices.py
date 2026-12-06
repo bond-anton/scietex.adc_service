@@ -1,5 +1,7 @@
 """Tests for the ADC device builder and registry."""
 
+import logging
+
 import pytest
 
 from scietex.adc_service import devices
@@ -22,7 +24,9 @@ from scietex.adc_service.devices import (
     UnknownDeviceType,
     UnknownParameter,
     build_adc,
+    bus_address,
     calibration_for,
+    duplicate_addresses,
     poll_plan,
     read_all_channels,
     read_channel,
@@ -141,7 +145,7 @@ def test_registry_records_bad_device_and_keeps_others(registry: AdcDeviceRegistr
         AdcServiceSettings(
             devices={
                 "bad": AdcDeviceSettings(type="ADS1115"),
-                "good": AdcDeviceSettings(type="FAKE"),
+                "good": AdcDeviceSettings(type="FAKE", select_pin=1),
             }
         )
     )
@@ -168,7 +172,14 @@ def test_registry_records_open_failure(registry: AdcDeviceRegistry, fake_parts: 
 
 def test_close_closes_all_and_is_idempotent(registry: AdcDeviceRegistry, fake_parts: None) -> None:
     """close() closes every device, clears the set, and tolerates a second call."""
-    registry.rebuild(AdcServiceSettings(devices={"a": AdcDeviceSettings(type="FAKE"), "b": AdcDeviceSettings(type="FAKE")}))
+    registry.rebuild(
+        AdcServiceSettings(
+            devices={
+                "a": AdcDeviceSettings(type="FAKE"),
+                "b": AdcDeviceSettings(type="FAKE", select_pin=1),
+            }
+        )
+    )
     first = registry.get("a")
     second = registry.get("b")
 
@@ -181,6 +192,125 @@ def test_close_closes_all_and_is_idempotent(registry: AdcDeviceRegistry, fake_pa
     with pytest.raises(DeviceUnavailable):
         registry.get("a")
     registry.close()
+
+
+def test_bus_address_defaults_to_bus_zero_and_chip_select_zero() -> None:
+    """An entry with no address fields addresses SPI bus 0, chip select 0."""
+    assert bus_address(AdcDeviceSettings(type="FAKE")) == "spi:0:0"
+
+
+def test_bus_address_uses_device_as_chip_select_when_select_pin_is_unset() -> None:
+    """The legacy ``device`` field is the chip select when ``select_pin`` is absent."""
+    assert bus_address(AdcDeviceSettings(type="FAKE", port=None, device=1)) == "spi:0:1"
+
+
+def test_bus_address_treats_select_pin_zero_as_a_real_pin() -> None:
+    """Pin zero and bus zero are addresses, not "unset"."""
+    assert bus_address(AdcDeviceSettings(type="FAKE", port=1, select_pin=0)) == "spi:1:0"
+
+
+def test_bus_address_prefers_select_pin_over_device() -> None:
+    """``select_pin`` wins when both address fields are set."""
+    assert bus_address(AdcDeviceSettings(type="FAKE", port=2, device=5, select_pin=7)) == "spi:2:7"
+
+
+def test_duplicate_addresses_returns_only_colliding_groups_sorted() -> None:
+    """One address claimed twice is reported; a distinct address is not."""
+    settings = AdcServiceSettings(
+        devices={
+            "b": AdcDeviceSettings(type="FAKE", device=1),
+            "a": AdcDeviceSettings(type="FAKE", device=1),
+            "c": AdcDeviceSettings(type="FAKE", select_pin=2),
+        }
+    )
+
+    assert duplicate_addresses(settings) == {"spi:0:1": ["a", "b"]}
+
+
+def test_duplicate_bus_address_opens_neither_device(
+    registry: AdcDeviceRegistry, fake_parts: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two ids on one chip select are both errors and neither is opened."""
+    with caplog.at_level(logging.ERROR):
+        registry.rebuild(
+            AdcServiceSettings(
+                devices={
+                    "a": AdcDeviceSettings(type="FAKE", device=1),
+                    "b": AdcDeviceSettings(type="FAKE", device=1),
+                }
+            )
+        )
+
+    expected = "bus address spi:0:1 is claimed by a, b; none of them will be opened"
+    assert registry.ids() == ["a", "b"]
+    assert set(registry.errors) == {"a", "b"}
+    assert set(registry.errors.values()) == {expected}
+    assert registry.opened("a") is None
+    assert registry.opened("b") is None
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert expected in errors[0].getMessage()
+
+
+def test_distinct_select_pins_on_one_bus_both_open(registry: AdcDeviceRegistry, fake_parts: None) -> None:
+    """Chip selects are distinct addresses; pin 0 and pin 1 do not collide."""
+    registry.rebuild(
+        AdcServiceSettings(
+            devices={
+                "a": AdcDeviceSettings(type="FAKE", port=0, select_pin=0),
+                "b": AdcDeviceSettings(type="FAKE", port=0, select_pin=1),
+            }
+        )
+    )
+
+    assert registry.errors == {}
+    assert registry.opened("a") is not None
+    assert registry.opened("b") is not None
+
+
+def test_same_select_pin_with_different_types_is_one_chip(
+    registry: AdcDeviceRegistry, fake_parts: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``type`` is not part of the address, so a mismatched pair is a collision."""
+    with caplog.at_level(logging.ERROR):
+        registry.rebuild(
+            AdcServiceSettings(
+                devices={
+                    "probe": AdcDeviceSettings(type="FAKE", select_pin=3),
+                    "legacy": AdcDeviceSettings(type="STUBBORN", select_pin=3),
+                }
+            )
+        )
+
+    assert set(registry.errors) == {"probe", "legacy"}
+    assert registry.opened("probe") is None
+    assert registry.opened("legacy") is None
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+
+
+def test_three_ids_on_one_address_report_one_group(
+    registry: AdcDeviceRegistry, fake_parts: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A three-way collision is a single group with one log line."""
+    with caplog.at_level(logging.ERROR):
+        registry.rebuild(
+            AdcServiceSettings(
+                devices={
+                    "c": AdcDeviceSettings(type="FAKE", device=2),
+                    "a": AdcDeviceSettings(type="FAKE", device=2),
+                    "b": AdcDeviceSettings(type="FAKE", device=2),
+                }
+            )
+        )
+
+    expected = "bus address spi:0:2 is claimed by a, b, c; none of them will be opened"
+    assert set(registry.errors) == {"a", "b", "c"}
+    assert set(registry.errors.values()) == {expected}
+    assert registry.opened("a") is None
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert expected in errors[0].getMessage()
 
 
 def test_get_unknown_id_raises_device_not_found(registry: AdcDeviceRegistry) -> None:
@@ -393,7 +523,12 @@ def test_identical_settings_skip_rebuild(
 def test_errors_cleared_on_successful_rebuild(registry: AdcDeviceRegistry, fake_parts: None) -> None:
     """A rebuild that no longer contains a failing device drops its error."""
     registry.rebuild(
-        AdcServiceSettings(devices={"bad": AdcDeviceSettings(type="ADS1115"), "good": AdcDeviceSettings(type="FAKE")})
+        AdcServiceSettings(
+            devices={
+                "bad": AdcDeviceSettings(type="ADS1115"),
+                "good": AdcDeviceSettings(type="FAKE", select_pin=1),
+            }
+        )
     )
     assert "bad" in registry.errors
 
@@ -409,7 +544,7 @@ def test_poll_targets_honours_poll_false(registry: AdcDeviceRegistry, fake_parts
         AdcServiceSettings(
             devices={
                 "polled": AdcDeviceSettings(type="FAKE"),
-                "manual": AdcDeviceSettings(type="FAKE", poll=False),
+                "manual": AdcDeviceSettings(type="FAKE", poll=False, select_pin=1),
             }
         )
     )
@@ -495,7 +630,7 @@ def test_poll_plan_skips_poll_false_and_disabled_service(registry: AdcDeviceRegi
     settings = AdcServiceSettings(
         devices={
             "polled": AdcDeviceSettings(type="FAKE", channels=[AdcChannelSettings(channel=0)]),
-            "manual": AdcDeviceSettings(type="FAKE", poll=False, channels=[AdcChannelSettings(channel=0)]),
+            "manual": AdcDeviceSettings(type="FAKE", poll=False, select_pin=1, channels=[AdcChannelSettings(channel=0)]),
         }
     )
     registry.rebuild(settings)
@@ -506,7 +641,7 @@ def test_poll_plan_skips_poll_false_and_disabled_service(registry: AdcDeviceRegi
         AdcServiceSettings(
             devices={
                 "polled": AdcDeviceSettings(type="FAKE", channels=[AdcChannelSettings(channel=0)]),
-                "manual": AdcDeviceSettings(type="FAKE", poll=False, channels=[AdcChannelSettings(channel=0)]),
+                "manual": AdcDeviceSettings(type="FAKE", poll=False, select_pin=1, channels=[AdcChannelSettings(channel=0)]),
             },
             poll_enabled=False,
         )

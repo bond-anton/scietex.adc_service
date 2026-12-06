@@ -88,7 +88,7 @@ async def test_build_telemetry_reports_channels_and_states(fake_parts) -> None:
     """A polled device reports its state, type, and per-channel snapshots."""
     settings = AdcServiceSettings(
         devices={
-            "adc1": AdcDeviceSettings(type="FAKE", poll=False),
+            "adc1": AdcDeviceSettings(type="FAKE", poll=False, select_pin=1),
             "adc0": AdcDeviceSettings(type="FAKE", v_ref=10.24),
         }
     )
