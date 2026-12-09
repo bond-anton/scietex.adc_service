@@ -40,6 +40,7 @@ from .devices import (
     AdcChannelPlan,
     AdcDeviceRegistry,
     ChannelReading,
+    Source,
     poll_plan,
     read_channel,
 )
@@ -95,6 +96,7 @@ class AdcChannelState(msgspec.Struct):
 
     value: float | None = None
     voltage: float | None = None
+    source: Source = "unavailable"
     ts: datetime | None = None
     error: str | None = None
 
@@ -255,6 +257,7 @@ class AdcPoller:
         channel_state = state.channels.setdefault(channel, AdcChannelState())
         channel_state.value = float(reading.code)
         channel_state.voltage = reading.voltage
+        channel_state.source = reading.source
         channel_state.ts = now
         channel_state.error = None
         state.state = STATE_OK
@@ -271,9 +274,12 @@ class AdcPoller:
             state.state = STATE_ERROR
         channel_state = state.channels.setdefault(channel, AdcChannelState())
         # The value is unknown after a failed frame: clearing it makes the UI
-        # render a gap with the error badge instead of a stale number.
+        # render a gap with the error badge instead of a stale number. The
+        # source follows the cleared voltage, so no entry claims a line produced
+        # a value it does not have.
         channel_state.value = None
         channel_state.voltage = None
+        channel_state.source = "unavailable"
         channel_state.ts = now
         channel_state.error = str(exc)
         self._logger.warning("Failed to read ADC %s[%d]: %s", device_id, channel, exc)

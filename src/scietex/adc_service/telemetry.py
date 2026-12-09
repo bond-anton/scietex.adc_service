@@ -30,10 +30,10 @@ if TYPE_CHECKING:
 TELEMETRY_INTERVAL: float = 2.0
 TELEMETRY_TTL: int = 6
 
-#: Payload revision: 3 added ``channel_count`` to every open device; 2 added
-#: the service/device states and the per-channel snapshots on top of the
-#: open-device list of revision 1.
-SCHEMA_VERSION: int = 3
+#: Payload revision: 4 added the per-channel ``source``; 3 added
+#: ``channel_count`` to every open device; 2 added the service/device states and
+#: the per-channel snapshots on top of the open-device list of revision 1.
+SCHEMA_VERSION: int = 4
 
 
 def _isoformat(value: datetime | None) -> str | None:
@@ -46,10 +46,13 @@ def _channel_payload(state: AdcChannelState) -> dict[str, Any]:
 
     The value is the raw code as a float; ``voltage`` stays ``None`` when the
     device has no reference, so the UI renders a dash instead of a fake zero.
+    ``source`` names the line that produced ``voltage`` and is reported even for
+    a channel in the error state, where it is ``"unavailable"``.
     """
     return {
         "value": state.value,
         "voltage": state.voltage,
+        "source": state.source,
         "ts": _isoformat(state.ts),
         "error": state.error,
     }

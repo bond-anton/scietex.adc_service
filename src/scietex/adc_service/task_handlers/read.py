@@ -25,7 +25,7 @@ from scietex.service.task_handler import (
     TaskResult,
 )
 
-from ..devices import AdcDeviceRegistry, read_all_channels, read_channel
+from ..devices import AdcDeviceRegistry, Source, read_all_channels, read_channel
 from ._request import decode_request, error_result, ok_result
 
 #: Task name for a single-channel read.
@@ -68,6 +68,9 @@ class AdcReadResponse(msgspec.Struct, frozen=True):
         code: Raw 12-bit code, rounded mean across the averaged reads.
         voltage: Code scaled by the channel calibration, or by the device
             reference when uncalibrated; ``None`` when neither yields a value.
+        source: Which line produced ``voltage``: a channel calibration, the
+            nominal reference scaling, or ``"unavailable"`` exactly when
+            ``voltage`` is ``None``.
     """
 
     device_id: str
@@ -75,6 +78,7 @@ class AdcReadResponse(msgspec.Struct, frozen=True):
     differential: bool
     code: int
     voltage: float | None
+    source: Source
 
 
 class AdcReadAllRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -95,11 +99,14 @@ class AdcReadAllResponse(msgspec.Struct, frozen=True):
         codes: Raw codes in single-ended channel order.
         voltages: ``codes`` scaled per channel by calibration or the one
             reference-voltage read; ``None`` where neither yields a value.
+        sources: Which line produced each entry of ``voltages``, index-aligned
+            with ``codes``.
     """
 
     device_id: str
     codes: list[int]
     voltages: list[float | None]
+    sources: list[Source]
 
 
 class AdcReadHandler(TaskHandler):
@@ -143,16 +150,21 @@ class AdcReadHandler(TaskHandler):
             return error_result(exc)
         first = readings[0]
         volts = [reading.voltage for reading in readings]
+        # A device without a configured reference reports no voltage on
+        # every read; averaging the rest would hide that the point has
+        # no calibrated meaning at all.
+        voltage = None if any(value is None for value in volts) else statistics.fmean(cast("list[float]", volts))
         return ok_result(
             AdcReadResponse(
                 device_id=first.device_id,
                 channel=first.channel,
                 differential=first.differential,
                 code=round(statistics.mean(reading.code for reading in readings)),
-                # A device without a configured reference reports no voltage on
-                # every read; averaging the rest would hide that the point has
-                # no calibrated meaning at all.
-                voltage=None if any(value is None for value in volts) else statistics.fmean(cast("list[float]", volts)),
+                voltage=voltage,
+                # Calibration cannot change between the reads of one task, so
+                # the first sample names the source; a hole in any sample still
+                # makes the aggregate unmeasurable, and the source follows it.
+                source=first.source if voltage is not None else "unavailable",
             )
         )
 
@@ -188,7 +200,7 @@ class AdcReadAllHandler(TaskHandler):
         """
         try:
             request = decode_request(task_data, AdcReadAllRequest)
-            codes, volts = await read_all_channels(self._devices, request.device_id)
+            codes, volts, sources = await read_all_channels(self._devices, request.device_id)
         except Exception as exc:
             return error_result(exc)
         return ok_result(
@@ -196,5 +208,6 @@ class AdcReadAllHandler(TaskHandler):
                 device_id=request.device_id,
                 codes=codes,
                 voltages=volts,
+                sources=sources,
             )
         )

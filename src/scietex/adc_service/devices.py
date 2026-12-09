@@ -21,6 +21,7 @@ import inspect
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from scietex.hal import adc as hal
 
@@ -28,6 +29,12 @@ from .config import AdcCalibrationSettings, AdcDeviceSettings, AdcServiceSetting
 
 #: 12-bit converter full scale; also the voltage divisor (DS21298E §4.2).
 FULL_SCALE: int = 1 << 12
+
+#: Which line produced a reported voltage: a channel calibration, the nominal
+#: ``v_ref`` scaling, or nothing at all. ``"unavailable"`` is the only source
+#: that pairs with ``voltage is None``, and `scale_code` is the one place that
+#: pairs them.
+Source = Literal["calibrated", "nominal", "unavailable"]
 
 #: Hard bounds on a sampling period. Below 100 ms one converter's blocking
 #: transaction would starve the event loop; above an hour the cadence is
@@ -420,17 +427,29 @@ def scale_code(
     code: int,
     v_ref: float | None,
     calibration: AdcCalibrationSettings | None,
-) -> float | None:
-    """Convert a raw code to volts, applying a positive-gain calibration.
+) -> tuple[float | None, Source]:
+    """Convert a raw code to volts and name the line that produced the value.
 
     A calibration replaces the nominal ``v_ref`` scaling entirely: its fitted
     slope and offset are the same source of truth the calibration tool used, so
     a point that was fitted round-trips to its reference voltage. A ``None``
     calibration, or one with a non-positive gain, falls back to `voltage`.
+
+    This is the only place in the package that decides between the two scalings,
+    so the value and its reported source cannot disagree: callers forward the
+    pair instead of re-testing the calibration themselves.
+
+    Returns:
+        ``(volts, "calibrated")`` under a usable calibration,
+        ``(volts, "nominal")`` when scaled by ``v_ref``, and
+        ``(None, "unavailable")`` when neither yields a value.
     """
     if calibration is not None and calibration.gain_code_per_v > 0:
-        return (code - calibration.zero_code) / calibration.gain_code_per_v
-    return voltage(code, v_ref)
+        return (code - calibration.zero_code) / calibration.gain_code_per_v, "calibrated"
+    volts = voltage(code, v_ref)
+    # Derived from the value itself, not from ``v_ref``, so "unavailable" can
+    # never be reported next to a number or the reverse.
+    return volts, "nominal" if volts is not None else "unavailable"
 
 
 def calibration_for(
@@ -458,13 +477,14 @@ def calibration_for(
 
 @dataclass(frozen=True)
 class ChannelReading:
-    """One sampled input: the raw code and the code converted to volts."""
+    """One sampled input: the raw code, its volts, and where those volts came from."""
 
     device_id: str
     channel: int
     differential: bool
     code: int
     voltage: float | None
+    source: Source
 
 
 async def read_channel(
@@ -499,20 +519,21 @@ async def read_channel(
             channel = registry.channel(device_id, index)
             calibration = calibration_for(registry, device_id, index)
         code = channel.value
-        volts = scale_code(code, device.v_ref, calibration)
+        volts, source = scale_code(code, device.v_ref, calibration)
     return ChannelReading(
         device_id=device_id,
         channel=index,
         differential=differential,
         code=code,
         voltage=volts,
+        source=source,
     )
 
 
 async def read_all_channels(
     registry: AdcDeviceRegistry,
     device_id: str,
-) -> tuple[list[int], list[float | None]]:
+) -> tuple[list[int], list[float | None], list[Source]]:
     """Sweep every single-ended input of ``device_id`` under the bus lock.
 
     `ADC.read_all()` is one device-level operation, so the sweep stays a single
@@ -525,8 +546,8 @@ async def read_all_channels(
         device = registry.get(device_id)
         codes = device.read_all()
         v_ref = device.v_ref
-        volts = [scale_code(code, v_ref, calibration_for(registry, device_id, index)) for index, code in enumerate(codes)]
-    return list(codes), volts
+        scaled = [scale_code(code, v_ref, calibration_for(registry, device_id, index)) for index, code in enumerate(codes)]
+    return list(codes), [volts for volts, _ in scaled], [source for _, source in scaled]
 
 
 @dataclass(frozen=True)

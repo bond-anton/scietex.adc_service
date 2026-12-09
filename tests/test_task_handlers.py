@@ -241,6 +241,7 @@ async def test_read_returns_code_and_voltage(fake_parts) -> None:
     assert response.differential is False
     assert response.code == 2048
     assert response.voltage == pytest.approx(1.65)
+    assert response.source == "nominal"
 
 
 @pytest.mark.asyncio
@@ -266,6 +267,7 @@ async def test_read_returns_calibrated_voltage_with_raw_code(fake_parts) -> None
     response = _decode(result, AdcReadResponse)
     assert response.code == 2600
     assert response.voltage == pytest.approx(2.5)
+    assert response.source == "calibrated"
 
 
 @pytest.mark.asyncio
@@ -281,6 +283,7 @@ async def test_read_without_reference_reports_no_voltage(fake_parts) -> None:
     response = _decode(result, AdcReadResponse)
     assert response.code == 100
     assert response.voltage is None
+    assert response.source == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -298,6 +301,7 @@ async def test_read_differential_pair(fake_parts) -> None:
     assert response.differential is True
     assert response.code == 300
     assert response.voltage == pytest.approx(300 * 3.3 / 4096)
+    assert response.source == "nominal"
 
 
 @pytest.mark.asyncio
@@ -316,6 +320,31 @@ async def test_read_averages_samples_in_one_task(fake_parts) -> None:
     assert channel.reads == 4
     assert response.code == 250  # mean 250.25, banker's rounding
     assert response.voltage == pytest.approx(250.25 * 3.3 / 4096)
+    assert response.source == "nominal"
+
+
+@pytest.mark.asyncio
+async def test_read_averaged_samples_report_one_uniform_source(fake_parts) -> None:
+    """Every sample of a task is scaled the same way, so the source is uniform."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
+    settings = AdcServiceSettings(
+        devices={
+            "adc0": AdcDeviceSettings(
+                type="FAKE", v_ref=3.3, channels=[AdcChannelSettings(channel=0, calibration=calibration)]
+            )
+        }
+    )
+    registry = _registry(settings)
+    channel = ScriptedChannel([1100, 1200, 1300])
+    _device(registry).channels = (channel,)
+
+    result = await _handler(AdcReadHandler, registry).handle(
+        _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "samples": 3}), capabilities=_capabilities()
+    )
+
+    response = _decode(result, AdcReadResponse)
+    assert response.voltage == pytest.approx(1.1)
+    assert response.source == "calibrated"
 
 
 @pytest.mark.asyncio
@@ -329,7 +358,10 @@ async def test_read_single_sample_is_the_pre_averaging_response(fake_parts) -> N
         _task(ADC_READ_TASK_NAME, {"device_id": "adc0", "channel": 2}), capabilities=_capabilities()
     )
 
-    assert result.payload == b'{"device_id":"adc0","channel":2,"differential":false,"code":2048,"voltage":1.65}'
+    assert (
+        result.payload
+        == b'{"device_id":"adc0","channel":2,"differential":false,"code":2048,"voltage":1.65,"source":"nominal"}'
+    )
 
 
 @pytest.mark.asyncio
@@ -361,9 +393,9 @@ async def test_read_missing_voltage_does_not_average_over_the_hole(fake_parts, m
     settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE", v_ref=3.3)})
     registry = _registry(settings)
     scripted = [
-        ChannelReading("adc0", 0, False, 100, 0.1),
-        ChannelReading("adc0", 0, False, 200, None),
-        ChannelReading("adc0", 0, False, 300, 0.3),
+        ChannelReading("adc0", 0, False, 100, 0.1, "nominal"),
+        ChannelReading("adc0", 0, False, 200, None, "unavailable"),
+        ChannelReading("adc0", 0, False, 300, 0.3, "nominal"),
     ]
 
     async def _next_reading(*_args, **_kwargs) -> ChannelReading:
@@ -378,6 +410,8 @@ async def test_read_missing_voltage_does_not_average_over_the_hole(fake_parts, m
     response = _decode(result, AdcReadResponse)
     assert response.code == 200
     assert response.voltage is None
+    # The first sample said "nominal", the aggregate has no value at all.
+    assert response.source == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -482,6 +516,40 @@ async def test_read_all_calls_device_read_all_once(fake_parts) -> None:
     assert calls == [1]
     assert response.codes == list(range(1, 9))
     assert response.voltages == pytest.approx([code * 3.3 / 4096 for code in range(1, 9)])
+    assert response.sources == ["nominal"] * 8
+
+
+@pytest.mark.asyncio
+async def test_read_all_sources_align_with_the_codes(fake_parts) -> None:
+    """Calibrated and nominal inputs of one device are named index-for-index."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
+    settings = AdcServiceSettings(
+        devices={
+            "adc0": AdcDeviceSettings(
+                type="FAKE",
+                v_ref=3.3,
+                channels=[
+                    AdcChannelSettings(channel=0, calibration=calibration),
+                    AdcChannelSettings(channel=3, calibration=calibration),
+                ],
+            )
+        }
+    )
+    registry = _registry(settings)
+    device = _device(registry)
+    for index, channel in enumerate(device.channels):
+        channel.code = index + 1
+
+    result = await _handler(AdcReadAllHandler, registry).handle(
+        _task(ADC_READ_ALL_TASK_NAME, {"device_id": "adc0"}), capabilities=_capabilities()
+    )
+
+    response = _decode(result, AdcReadAllResponse)
+    assert response.codes == list(range(1, 9))
+    assert response.sources == ["calibrated", "nominal", "nominal", "calibrated"] + ["nominal"] * 4
+    assert len(response.sources) == len(response.voltages) == len(response.codes)
+    assert response.voltages[0] == pytest.approx((1 - calibration.zero_code) / calibration.gain_code_per_v)
+    assert response.voltages[1] == pytest.approx(2 * 3.3 / 4096)
 
 
 @pytest.mark.asyncio
@@ -494,6 +562,7 @@ async def test_read_all_without_reference_reports_no_voltages(fake_parts) -> Non
     response = _decode(result, AdcReadAllResponse)
     assert response.codes == [0] * 8
     assert response.voltages == [None] * 8
+    assert response.sources == ["unavailable"] * 8
 
 
 @pytest.mark.asyncio

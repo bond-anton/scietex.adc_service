@@ -351,21 +351,46 @@ def test_scale_code_round_trips_a_fitted_point() -> None:
     reference_volts = 2.5
     code = int(reference_volts * calibration.gain_code_per_v + calibration.zero_code)
 
-    assert scale_code(code, 3.3, calibration) == pytest.approx(reference_volts)
+    volts, source = scale_code(code, 3.3, calibration)
+
+    assert volts == pytest.approx(reference_volts)
+    assert source == "calibrated"
 
 
 def test_scale_code_calibration_wins_over_reference() -> None:
     """With a positive gain, ``v_ref`` is not consulted at all."""
     calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
 
-    assert scale_code(2600, 5.0, calibration) == pytest.approx(2.5)
+    volts, source = scale_code(2600, 5.0, calibration)
+
+    assert volts == pytest.approx(2.5)
+    assert source == "calibrated"
 
 
 def test_scale_code_calibration_without_reference_yields_volts() -> None:
     """A calibrated input is measurable even when the device has no ``v_ref``."""
     calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
 
-    assert scale_code(2600, None, calibration) == pytest.approx(2.5)
+    volts, source = scale_code(2600, None, calibration)
+
+    assert volts == pytest.approx(2.5)
+    assert source == "calibrated"
+
+
+def test_scale_code_nominal_source_when_only_the_reference_scales() -> None:
+    """No calibration means the device reference produced the volts."""
+    volts, source = scale_code(2048, 3.3, None)
+
+    assert volts == pytest.approx(2048 * 3.3 / 4096)
+    assert source == "nominal"
+
+
+def test_scale_code_unavailable_source_without_calibration_or_reference() -> None:
+    """No calibration and no reference: nothing produced a voltage."""
+    volts, source = scale_code(2048, None, None)
+
+    assert volts is None
+    assert source == "unavailable"
 
 
 @pytest.mark.parametrize("gain", [0.0, -1000.0])
@@ -373,14 +398,30 @@ def test_scale_code_non_positive_gain_falls_back_to_nominal(gain: float) -> None
     """A degenerate calibration disables itself instead of dividing by zero."""
     calibration = AdcCalibrationSettings(gain_code_per_v=gain, zero_code=100.0)
 
-    assert scale_code(2048, 3.3, calibration) == pytest.approx(2048 * 3.3 / 4096)
+    volts, source = scale_code(2048, 3.3, calibration)
+
+    assert volts == pytest.approx(2048 * 3.3 / 4096)
+    assert source == "nominal"
+
+
+def test_scale_code_non_positive_gain_without_reference_is_unavailable() -> None:
+    """A degenerate calibration cannot rescue a device with no reference."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=0.0, zero_code=100.0)
+
+    volts, source = scale_code(2048, None, calibration)
+
+    assert volts is None
+    assert source == "unavailable"
 
 
 def test_scale_code_passes_negative_volts_through() -> None:
     """The offset may place the reading below zero; it is not clamped."""
     calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=5000.0)
 
-    assert scale_code(100, 3.3, calibration) == pytest.approx(-4.9)
+    volts, source = scale_code(100, 3.3, calibration)
+
+    assert volts == pytest.approx(-4.9)
+    assert source == "calibrated"
 
 
 def test_calibration_for_resolves_the_configured_row(registry: AdcDeviceRegistry, fake_parts: None) -> None:
@@ -427,6 +468,7 @@ async def test_read_channel_keeps_code_raw_and_scales_voltage(registry: AdcDevic
 
     assert reading.code == 2600
     assert reading.voltage == pytest.approx(2.5)
+    assert reading.source == "calibrated"
 
 
 @pytest.mark.asyncio
@@ -453,6 +495,18 @@ async def test_differential_read_ignores_single_ended_calibration(registry: AdcD
     assert reading.differential is True
     assert reading.code == 2048
     assert reading.voltage == pytest.approx(2048 * 3.3 / 4096)
+    assert reading.source == "nominal"
+
+
+@pytest.mark.asyncio
+async def test_differential_read_without_reference_is_unavailable(registry: AdcDeviceRegistry, fake_parts: None) -> None:
+    """A pair on a device with no reference has no line to report."""
+    registry.rebuild(AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE")}))
+
+    reading = await read_channel(registry, "adc0", 0, differential=True)
+
+    assert reading.voltage is None
+    assert reading.source == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -478,12 +532,13 @@ async def test_read_all_channels_scales_each_input_independently(registry: AdcDe
     device.channels[1].code = 200
     device.channels[2].code = 400
 
-    codes, volts = await read_all_channels(registry, "adc0")
+    codes, volts, sources = await read_all_channels(registry, "adc0")
 
     assert codes == [1100, 200, 400, 0, 0, 0, 0, 0]
     assert volts[0] == pytest.approx(1.0)
     assert volts[1] == pytest.approx(200 * 3.3 / 4096)
     assert volts[2] == pytest.approx(400 * 3.3 / 4096)
+    assert sources == ["calibrated"] + ["nominal"] * 7
 
 
 def test_rebuild_closes_old_generation_and_bumps_generation(registry: AdcDeviceRegistry, fake_parts: None) -> None:

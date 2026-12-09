@@ -9,7 +9,12 @@ from glide import ExpiryType, RequestError
 
 from scietex.adc_service import telemetry as telemetry_module
 from scietex.adc_service.adc_worker import AdcWorker
-from scietex.adc_service.config import AdcDeviceSettings, AdcServiceSettings
+from scietex.adc_service.config import (
+    AdcCalibrationSettings,
+    AdcChannelSettings,
+    AdcDeviceSettings,
+    AdcServiceSettings,
+)
 from scietex.adc_service.devices import AdcDeviceRegistry
 from scietex.adc_service.poller import AdcPoller
 from scietex.adc_service.telemetry import (
@@ -115,6 +120,7 @@ async def test_build_telemetry_reports_channels_and_states(fake_parts) -> None:
     channel = polled["channels"]["2"]
     assert channel["value"] == 512.0
     assert channel["voltage"] == pytest.approx(512 * 10.24 / 4096)
+    assert channel["source"] == "nominal"
     assert channel["ts"] is not None
     assert channel["error"] is None
     stopped = payload["devices"]["adc1"]
@@ -162,12 +168,42 @@ async def test_voltage_stays_none_without_reference(fake_parts) -> None:
     channel = payload["devices"]["adc0"]["channels"]["0"]
     assert channel["value"] == 100.0
     assert channel["voltage"] is None
+    assert channel["source"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_channel_source_reports_the_calibrated_line(fake_parts) -> None:
+    """A calibrated input publishes the line that produced its voltage."""
+    calibration = AdcCalibrationSettings(gain_code_per_v=1000.0, zero_code=100.0)
+    settings = AdcServiceSettings(
+        devices={
+            "adc0": AdcDeviceSettings(
+                type="FAKE",
+                v_ref=3.3,
+                channels=[AdcChannelSettings(channel=0, calibration=calibration)],
+            )
+        }
+    )
+    registry = _registry(settings)
+    poller = _poller(registry, settings)
+    registry.get("adc0").channels[0].code = 1100
+    await poller.start()
+    try:
+        await poller._read_and_publish("adc0", 0)
+    finally:
+        await poller.stop()
+
+    payload = build_telemetry(FakeAdcWorker(settings=settings, registry=registry, poller=poller))
+
+    channel = payload["devices"]["adc0"]["channels"]["0"]
+    assert channel["voltage"] == pytest.approx(1.0)
+    assert channel["source"] == "calibrated"
 
 
 @pytest.mark.asyncio
 async def test_error_threshold_flips_state_and_recovery_clears_it(fake_parts) -> None:
     """Consecutive failures reach the threshold; one success restores the device."""
-    settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE")}, failure_threshold=2)
+    settings = AdcServiceSettings(devices={"adc0": AdcDeviceSettings(type="FAKE", v_ref=3.3)}, failure_threshold=2)
     registry = _registry(settings)
     poller = _poller(registry, settings)
     channel = ToggleChannel()
@@ -183,6 +219,9 @@ async def test_error_threshold_flips_state_and_recovery_clears_it(fake_parts) ->
         assert failed["devices"]["adc0"]["last_error"] == "bus error"
         assert failed["devices"]["adc0"]["channels"]["0"]["value"] is None
         assert failed["devices"]["adc0"]["channels"]["0"]["error"] == "bus error"
+        # The source is still published for a failed channel, and it follows
+        # the cleared voltage rather than a stale success.
+        assert failed["devices"]["adc0"]["channels"]["0"]["source"] == "unavailable"
 
         channel.exc = None
         channel.code = 7
@@ -193,6 +232,7 @@ async def test_error_threshold_flips_state_and_recovery_clears_it(fake_parts) ->
         assert recovered["devices"]["adc0"]["last_error"] is None
         assert recovered["devices"]["adc0"]["channels"]["0"]["value"] == 7.0
         assert recovered["devices"]["adc0"]["channels"]["0"]["error"] is None
+        assert recovered["devices"]["adc0"]["channels"]["0"]["source"] == "nominal"
     finally:
         await poller.stop()
 
@@ -258,3 +298,8 @@ def test_state_constants_are_the_contract() -> None:
     assert telemetry_module.STATE_OK == "ok"
     assert telemetry_module.STATE_ERROR == "error"
     assert telemetry_module.STATE_STOPPED == "stopped"
+
+
+def test_schema_version_is_four() -> None:
+    """Revision 4 is the one that ships the per-channel ``source``."""
+    assert SCHEMA_VERSION == 4
